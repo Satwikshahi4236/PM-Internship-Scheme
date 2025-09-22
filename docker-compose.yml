@@ -1,0 +1,396 @@
+version: "3.9"
+
+services:
+  ########################################################
+  # 1. FastAPI Backend
+  ########################################################
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: backend-development
+    ports:
+      - "8000:8000"
+    environment:
+      - ENVIRONMENT=development
+      - DEBUG=true
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-pm-internship-jwt-secret-key-2025-dev-change-in-production}
+      - JWT_ALGORITHM=${JWT_ALGORITHM:-HS256}
+      - JWT_ACCESS_TOKEN_EXPIRE_MINUTES=${JWT_ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+      - JWT_REFRESH_TOKEN_EXPIRE_DAYS=${JWT_REFRESH_TOKEN_EXPIRE_DAYS:-7}
+      - SECRET_KEY=pm-internship-secure-key-2025-dev
+      - API_KEY=pm-internship-api-key-secure
+      - BCRYPT_ROUNDS=${BCRYPT_ROUNDS:-12}
+      - CORS_ORIGINS=http://localhost:3000,https://localhost:3000
+      - CORS_ALLOW_CREDENTIALS=true
+      - CORS_ALLOW_METHODS=GET,POST,PUT,DELETE,OPTIONS
+      - CORS_ALLOW_HEADERS=*
+      - DATABASE_URL=postgresql://postgres:password@db:5432/pm_internship_db
+      - REDIS_URL=redis://redis:6379/0
+      - REDIS_AUTH_URL=redis://redis-auth:6379/0
+      - HF_MODEL_NAME=sentence-transformers/all-MiniLM-L6-v2
+      - HF_CACHE_DIR=/tmp/hf_cache
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+    volumes:
+      - ./backend/src:/app/src
+      - ./backend/credentials:/app/credentials:ro
+      - uploads_volume:/app/uploads
+      - logs_volume:/app/logs
+    depends_on:
+      - db
+      - redis
+      - redis-auth
+    networks:
+      - pm_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  ########################################################
+  # 2. Redis Token Blacklist Service
+  ########################################################
+  redis-auth:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis_auth_data:/data
+    networks:
+      - pm_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru --port 6379
+
+  ########################################################
+  # 3. Celery Worker
+  ########################################################
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: backend-development
+    environment:
+      - DATABASE_URL=postgresql://postgres:password@db:5432/pm_internship_db
+      - REDIS_URL=redis://redis:6379/0
+      - REDIS_AUTH_URL=redis://redis-auth:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-pm-internship-jwt-secret-key-2025-dev-change-in-production}
+    volumes:
+      - ./backend/src:/app/src
+      - ./backend/credentials:/app/credentials:ro
+      - uploads_volume:/app/uploads
+      - logs_volume:/app/logs
+    depends_on:
+      - db
+      - redis
+      - redis-auth
+    networks:
+      - pm_network
+    command: ["celery", "-A", "src.workers.celery_app", "worker", "--loglevel=info"]
+
+  ########################################################
+  # 4. Celery Beat
+  ########################################################
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: backend-development
+    environment:
+      - DATABASE_URL=postgresql://postgres:password@db:5432/pm_internship_db
+      - REDIS_URL=redis://redis:6379/0
+      - REDIS_AUTH_URL=redis://redis-auth:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-pm-internship-jwt-secret-key-2025-dev-change-in-production}
+    volumes:
+      - ./backend/src:/app/src
+      - ./backend/credentials:/app/credentials:ro
+      - celery_beat_volume:/app/celerybeat-schedule
+    depends_on:
+      - db
+      - redis
+      - redis-auth
+    networks:
+      - pm_network
+    command: ["celery", "-A", "src.workers.celery_app", "beat", "--loglevel=info"]
+
+  ########################################################
+  # 5. PostgreSQL Database
+  ########################################################
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: pm_internship_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --lc-collate=C --lc-ctype=C"
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./data/migrations/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - pm_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pm_internship_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  ########################################################
+  # 6. Redis Cache & Broker
+  ########################################################
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - pm_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    command: redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy allkeys-lru
+
+  ########################################################
+  # 7. Frontend Development
+  ########################################################
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: frontend-development
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=development
+      - VITE_API_BASE_URL=http://localhost:8000
+      - VITE_APP_NAME=PM Internship Allocation
+      - VITE_JWT_STORAGE_KEY=pm_internship_token
+      - VITE_REFRESH_TOKEN_KEY=pm_internship_refresh_token
+      - VITE_TOKEN_REFRESH_THRESHOLD=300000
+    volumes:
+      - ./frontend/src:/app/src
+      - ./frontend/public:/app/public
+      - /app/node_modules
+    networks:
+      - pm_network
+    depends_on:
+      - backend
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  ########################################################
+  # 8. Flower Monitoring
+  ########################################################
+  flower:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: backend-development
+    ports:
+      - "5555:5555"
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+    depends_on:
+      - redis
+      - celery-worker
+    networks:
+      - pm_network
+    command: ["celery", "-A", "src.workers.celery_app", "flower", "--port=5555"]
+    profiles:
+      - monitoring
+
+  ########################################################
+  # 9. Nginx (Production)
+  ########################################################
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./frontend/dist:/usr/share/nginx/html:ro
+      - ./.gcloud/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./.gcloud/ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - backend-prod
+      - frontend-prod
+    networks:
+      - pm_network
+    profiles:
+      - production
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  ########################################################
+  # 10. pgAdmin
+  ########################################################
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    environment:
+      PGLADMIN_DEFAULT_EMAIL: admin@pm-internship.local
+      PGADMIN_DEFAULT_PASSWORD: admin
+      PGADMIN_CONFIG_SERVER_MODE: 'False'
+    ports:
+      - "8080:80"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    depends_on:
+      - db
+    networks:
+      - pm_network
+    profiles:
+      - dev-tools
+
+  ########################################################
+  # 11. Mailhog
+  ########################################################
+  mailhog:
+    image: mailhog/mailhog:latest
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    networks:
+      - pm_network
+    profiles:
+      - dev-tools
+
+  ########################################################
+  # 12. Production Frontend
+  ########################################################
+  frontend-prod:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      target: frontend-production
+    ports:
+      - "3001:80"
+    depends_on:
+      - backend-prod
+    networks:
+      - pm_network
+    environment:
+      - BACKEND_URL=http://backend-prod:8000
+    profiles:
+      - production
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  ########################################################
+  # 13. Production Backend
+  ########################################################
+  backend-prod:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      target: backend-production
+    ports:
+      - "8001:8000"
+    environment:
+      - ENVIRONMENT=production
+      - DEBUG=false
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-pm-internship-jwt-secret-key-2025-dev-change-in-production}
+      - DATABASE_URL=postgresql://postgres:password@db:5432/pm_internship_db
+      - REDIS_URL=redis://redis:6379/0
+      - REDIS_AUTH_URL=redis://redis-auth:6379/0
+    volumes:
+      - ./backend/credentials:/app/credentials:ro
+      - uploads_volume:/app/uploads
+      - logs_volume:/app/logs
+    depends_on:
+      - db
+      - redis
+      - redis-auth
+    networks:
+      - pm_network
+    profiles:
+      - production
+
+  ########################################################
+  # 14. Fullstack Development
+  ########################################################
+  fullstack-dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: fullstack-development
+    ports:
+      - "3002:3000"
+      - "8002:8000"
+    environment:
+      - NODE_ENV=development
+      - VITE_API_BASE_URL=http://localhost:8002
+      - DATABASE_URL=postgresql://postgres:password@db:5432/pm_internship_db
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-pm-internship-jwt-secret-key-2025-dev-change-in-production}
+    volumes:
+      - ./backend:/app/backend
+      - ./frontend:/app/frontend
+      - uploads_volume:/app/uploads
+    depends_on:
+      - db
+      - redis
+      - redis-auth
+    networks:
+      - pm_network
+    profiles:
+      - fullstack
+
+########################################################
+# Volumes
+########################################################
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  redis_auth_data:
+    driver: local
+  uploads_volume:
+    driver: local
+  logs_volume:
+    driver: local
+  celery_beat_volume:
+    driver: local
+  pgadmin_data:
+    driver: local
+
+########################################################
+# Networks
+########################################################
+networks:
+  pm_network:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.21.0.0/16
+          gateway: 172.21.0.1
